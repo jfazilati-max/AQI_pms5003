@@ -1,6 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-feature android:name="android.hardware.usb.host" />
-    <application android:label="PMS5003" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    <application android:icon="@drawable/icon" android:label="PMS5003" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|uiMode">
             <intent-filter>
