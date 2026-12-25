@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>نمایشگر PMS5003</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef3f5;--ink:#14323d;--line:#9bb4bd;--accent:#0b7285}
+@media (prefers-color-scheme:dark){:root{--bg:#10242c;--ink:#e3eef1;--line:#3d5c68;--accent:#66d9e8}}
+body{margin:0;padding:24px;background:var(--bg);color:var(--ink);font-family:Vazirmatn,Tahoma,sans-serif}
+main{max-width:640px;margin:auto}
+h1{font-size:1.4rem}
+button{font:inherit;padding:8px 18px;border:2px solid var(--accent);background:none;color:var(--ink);border-radius:6px;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}
+.row{display:flex;justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--line);padding:12px 0}
+.row b{font-size:4rem;color:var(--accent);font-variant-numeric:tabular-nums}
+#box{margin:16px 0;padding:16px;border-radius:8px;text-align:center;border:2px solid var(--line)}
+#box b{display:block;font-size:4.5rem}
+.avg{display:flex;gap:12px;margin-bottom:16px}
+.avg div{flex:1;padding:12px;border-radius:8px;text-align:center;border:2px solid var(--line)}
+.avg b{display:block;font-size:2.5rem}
+code{white-space:normal;word-spacing:.2em}
+@media (max-width:480px){body{padding:12px}h1{font-size:1.15rem}button{width:100%;margin-bottom:8px;min-height:48px}.row b{font-size:2.8rem}.avg{gap:8px}#box b{font-size:3.8rem}}
+</style>
+</head>
+<body>
+<main>
+  <h1>ذرات معلق، سنسور PMS5003</h1>
+  <button id="connect">اتصال به سنسور</button>
+  <button id="save" disabled>ذخیره CSV</button>
+  <p id="status">مبدل USB را وصل کنید و دکمه اتصال را بزنید.</p>
+  <div id="box">شاخص کیفیت هوا (AQI)<b id="aqi">–</b><span id="level">منتظر داده</span></div>
+  <div class="avg">
+    <div id="allBox">میانگین AQI از ابتدا<b id="allAvg">–</b><span id="allTime"></span></div>
+    <div id="recentBox">میانگین AQI ۳۰ دقیقه اخیر<b id="recentAvg">–</b><span id="recentTime"></span></div>
+  </div>
+  <div class="row"><span dir="ltr">PM1.0 (µg/m³)</span><b id="pm1">–</b></div>
+  <div class="row"><span dir="ltr">PM2.5 (µg/m³)</span><b id="pm25">–</b></div>
+  <div class="row"><span dir="ltr">PM10 (µg/m³)</span><b id="pm10">–</b></div>
+</main>
+<section style="max-width:640px;margin:32px auto">
+  <h2>خروجی خام سنسور (فریم ۳۲ بایتی، هگز)</h2>
+  <div id="frame"></div>
+  <h2>داده کامل دریافتی از پورت</h2>
+  <pre id="raw" dir="ltr" style="text-align:left;white-space:pre-wrap;border:1px solid var(--line);padding:12px;max-height:320px;overflow:auto">--</pre>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const log = [];
+let buf = [];
+
+// [اولین بایت, آخرین بایت, رنگ, توضیح, نام مقادیر]
+const FIELDS = [
+  [0,1,'#607d8b','سرآیند فریم (همیشه 42 4D)'],
+  [2,3,'#8e24aa','طول ادامه فریم (28 بایت)'],
+  [4,9,'#1565c0','غلظت CF=1 (µg/m³)',['PM1.0','PM2.5','PM10']],
+  [10,15,'#2e7d32','غلظت هوای محیط (µg/m³)',['PM1.0','PM2.5','PM10']],
+  [16,27,'#e67700','تعداد ذرات در 0.1 لیتر هوا',['>0.3µm','>0.5µm','>1.0µm','>2.5µm','>5.0µm','>10µm']],
+  [28,29,'#795548','رزرو (در برخی نسخه‌ها: نسخه و کد خطا)'],
+  [30,31,'#c62828','checksum: مجموع ۳۰ بایت اول']];
+
+function showFrame(f) {
+  $('frame').innerHTML = FIELDS.map(([from, to, color, title, names]) => {
+    const hex = f ? f.slice(from, to + 1).map(x => x.toString(16).padStart(2, '0').toUpperCase()).join(' ') : '--';
+    const values = f && names ? names.map((n, i) =>
+      `<bdi dir="ltr">${n} = ${f[from + 2 * i] * 256 + f[from + 2 * i + 1]}</bdi>`).join('، ') : '';
+    return `<div style="border-right:6px solid ${color};background:${color}22;padding:8px 12px;margin:8px 0">
+      <code dir="ltr" style="display:block;font-size:1.1rem">${hex}</code>
+      <div>بایت ${from} تا ${to}: ${title}</div><div>${values}</div></div>`;
+  }).join('');
+}
+showFrame();
+
+const rawBytes = [];
+function showRaw(bytes) {
+  rawBytes.push(...bytes);
+  rawBytes.splice(0, rawBytes.length - 320); // حدود ۱۰ فریم آخر
+  $('raw').textContent = rawBytes.map(x => x.toString(16).padStart(2, '0').toUpperCase())
+    .join(' ').replace(/ 42 4D/g, '\n42 4D'); // هر فریم در خط تازه
+}
+
+function feed(bytes) {
+  showRaw(bytes);
+  buf.push(...bytes);
+  while (buf.length >= 32) {
+    if (buf[0] !== 0x42 || buf[1] !== 0x4d) { buf.shift(); continue; }
+    const word = i => buf[i] * 256 + buf[i + 1];
+    const sum = buf.slice(0, 30).reduce((a, b) => a + b, 0);
+    if (word(2) !== 28 || sum !== word(30)) { buf.shift(); continue; }
+    show(word(10), word(12), word(14)); // مقادیر هوای محیط
+    showFrame(buf.splice(0, 32));
+  }
+}
+
+// US EPA 2024: [حد بالای غلظت, حد بالای AQI]
+const PM25 = [[9,50],[35.4,100],[55.4,150],[125.4,200],[225.4,300],[325.4,500]];
+const PM10 = [[54,50],[154,100],[254,150],[354,200],[424,300],[604,500]];
+const step = t => t === PM25 ? 0.1 : 1;
+
+function toAqi(c, table) {
+  let lo = 0, aqiLo = 0;
+  for (const [hi, aqiHi] of table) {
+    if (c <= hi) return Math.round((aqiHi - aqiLo) / (hi - lo) * (c - lo) + aqiLo);
+    lo = hi + step(table);
+    aqiLo = aqiHi + 1;
+  }
+  return 500;
+}
+
+function showAqi(aqi) {
+  const [, color, name] = [[50,'#1e7d32','خوب (سبز)'], [100,'#1565c0','متوسط'],
+    [150,'#e67700','ناسالم برای گروه‌های حساس'], [200,'#c62828','ناسالم'],
+    [500,'#6a1b9a','بسیار ناسالم یا خطرناک']].find(x => aqi <= x[0]);
+  $('aqi').textContent = aqi;
+  $('level').textContent = name.replace(' (سبز)', '');
+  Object.assign($('box').style, { background: color, borderColor: color, color: '#fff' });
+}
+
+function showAverage(prefix, rows) {
+  const avg = Math.round(rows.reduce((sum, r) => sum + r[4], 0) / rows.length);
+  const minutes = (Date.parse(rows[rows.length - 1][0]) - Date.parse(rows[0][0])) / 60000;
+  const colors = [[50,'#1e7d32'],[100,'#1565c0'],[150,'#e67700'],[200,'#c62828'],[500,'#6a1b9a']];
+  const color = colors.find(x => avg <= x[0])[1];
+  $(prefix + 'Avg').textContent = avg;
+  $(prefix + 'Time').textContent = 'بازه: ' + Math.floor(minutes) + ' دقیقه';
+  Object.assign($(prefix + 'Box').style, { background: color, borderColor: color, color: '#fff' });
+}
+
+function show(a, b, c) {
+  const aqi = Math.max(toAqi(b, PM25), toAqi(c, PM10));
+  showAqi(aqi);
+  $('pm1').textContent = a;
+  $('pm25').textContent = b;
+  $('pm10').textContent = c;
+  const t = new Date();
+  log.push([t.toISOString(), a, b, c, aqi]);
+  showAverage('all', log);
+  const since = t.getTime() - 30 * 60000;
+  showAverage('recent', log.filter(r => Date.parse(r[0]) >= since));
+  $('status').textContent = 'آخرین قرائت: ' + t.toLocaleTimeString('fa-IR');
+  $('save').disabled = false;
+}
+
+const status = t => $('status').textContent = t;
+
+// گوشی اندروید: راه‌اندازی مبدل PL2303HXA با WebUSB
+async function connectUsb() {
+  let dev;
+  try {
+    dev = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x067b }] });
+    await dev.open();
+    if (!dev.configuration) await dev.selectConfiguration(1);
+    await dev.claimInterface(0);
+    const vendor = (value, index = 0) => ({ requestType: 'vendor', recipient: 'device', request: 1, value, index });
+    const read = v => dev.controlTransferIn(vendor(v), 1);
+    const write = (v, i) => dev.controlTransferOut(vendor(v, i));
+    await read(0x8484); await write(0x0404, 0); await read(0x8484); await read(0x8383);
+    await read(0x8484); await write(0x0404, 1); await read(0x8484); await read(0x8383);
+    await write(0, 1); await write(1, 0); await write(2, 0x44);
+    const cdc = { requestType: 'class', recipient: 'interface', index: 0 };
+    // 9600 baud, 8N1
+    await dev.controlTransferOut({ ...cdc, request: 0x20, value: 0 }, new Uint8Array([0x80, 0x25, 0, 0, 0, 0, 8]));
+    await dev.controlTransferOut({ ...cdc, request: 0x22, value: 3 });
+    const input = dev.configuration.interfaces[0].alternate.endpoints
+      .find(e => e.direction === 'in' && e.type === 'bulk').endpointNumber;
+    $('connect').disabled = true;
+    buf = [];
+    status('متصل شد. منتظر داده...');
+    navigator.wakeLock?.request('screen').catch(() => {});
+    while (true) {
+      const result = await dev.transferIn(input, 64);
+      if (result.status !== 'ok') throw new Error(result.status);
+      feed(new Uint8Array(result.data.buffer));
+    }
+  } catch (e) {
+    status('خطای USB: ' + e.message);
+    $('connect').disabled = false;
+    if (dev?.opened) await dev.close().catch(() => {});
+  }
+}
+
+async function connectSerial() {
+  if (!('serial' in navigator)) {
+    $('status').textContent = 'این مرورگر پورت سریال ندارد. فایل را در Chrome یا Edge روی کامپیوتر باز کنید.';
+    return;
+  }
+  let port;
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 9600 });
+  } catch (e) {
+    $('status').textContent = 'اتصال برقرار نشد. پورت را انتخاب کنید و برنامه‌های دیگری را که از آن استفاده می‌کنند ببندید.';
+    return;
+  }
+  $('connect').disabled = true;
+  buf = [];
+  $('status').textContent = 'متصل شد. منتظر داده...';
+  const reader = port.readable.getReader();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      feed(value);
+    }
+  } catch (e) {
+    $('status').textContent = 'ارتباط قطع شد. مبدل را دوباره وصل کنید.';
+  } finally {
+    reader.releaseLock();
+    await port.close().catch(() => {});
+    $('connect').disabled = false;
+  }
+}
+
+$('connect').onclick = () => {
+  if (window.Android) Android.connect();
+  else if (/Android/i.test(navigator.userAgent) && navigator.usb) connectUsb();
+  else connectSerial();
+};
+
+$('save').onclick = () => {
+  const csv = 'time,pm1.0,pm2.5,pm10,aqi\n' + log.map(r => r.join(',')).join('\n');
+  if (window.Android) return Android.saveCsv(csv);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = 'pms5003_log.csv';
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+</script>
+</body>
+</html>
